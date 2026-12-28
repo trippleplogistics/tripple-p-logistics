@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { supabase, supabaseConfigured } from './supabase'
 import {
   LayoutDashboard, BusFront, Users, Wallet, Receipt, LogOut,
-  RefreshCw, Plus, Menu, X, ShieldCheck, AlertCircle, Wrench, BellRing
+  RefreshCw, Plus, Menu, X, ShieldCheck, AlertCircle, Wrench, BellRing, ClipboardList
 } from 'lucide-react'
 
 const money = value => new Intl.NumberFormat('en-US', {
@@ -71,7 +71,7 @@ function App() {
   const nav = useMemo(() => {
     const common = [{name:'Dashboard', icon:LayoutDashboard}, {name:'Revenue',icon:Wallet}, {name:'Expenses',icon:Receipt}, {name:'Payroll',icon:Users}]
     if (role === 'owner' || role === 'manager') common.push({name:'Vehicles',icon:BusFront},{name:'Staff',icon:Users})
-    common.push({name:'Vehicle Service',icon:Wrench})
+    common.push({name:'Vehicle Service',icon:Wrench},{name:'Crew Assignments',icon:ClipboardList})
     return common
   }, [role])
 
@@ -102,7 +102,8 @@ function App() {
       {page==='Payroll' && <Payroll refresh={refresh}/>}
       {page==='Vehicles' && <Vehicles refresh={refresh}/>}
       {page==='Staff' && <Staff refresh={refresh}/>}
-      {page==='Vehicle Service' && <VehicleService refresh={refresh} role={role}/>} 
+      {page==='Vehicle Service' && <VehicleService refresh={refresh} role={role}/>}
+      {page==='Crew Assignments' && <CrewAssignments refresh={refresh} role={role}/>}
     </main>
   </div>
 }
@@ -198,23 +199,158 @@ function VehicleService({refresh,role}) {
   </div>
 }
 
+function resolveCrewAssignment(assignments, vehicleId, crewRole, date) {
+  const eligible = assignments.filter(item =>
+    item.vehicle_id === vehicleId &&
+    item.crew_role === crewRole &&
+    item.start_date <= date &&
+    (!item.end_date || item.end_date >= date)
+  )
+  const temporary = eligible
+    .filter(item => item.assignment_type === 'temporary')
+    .sort((a,b) => b.start_date.localeCompare(a.start_date))[0]
+  if (temporary) return temporary
+  return eligible
+    .filter(item => item.assignment_type === 'permanent')
+    .sort((a,b) => b.start_date.localeCompare(a.start_date))[0] || null
+}
+
+function CrewAssignments({refresh,role}) {
+  const [version,setVersion] = useState(0)
+  const reloadKey = `${refresh}-${version}`
+  const vehicles = useRows('vehicles',reloadKey)
+  const staff = useRows('staff',reloadKey)
+  const assignments = useRows('vehicle_crew_assignments',reloadKey,'start_date')
+  const [form,setForm] = useState({vehicle_id:'',crew_role:'driver',staff_id:'',assignment_type:'permanent',start_date:dateOnly(new Date()),end_date:'',notes:''})
+  const [message,setMessage] = useState('')
+  const [closingDates,setClosingDates] = useState({})
+  const canManage = role === 'owner' || role === 'manager'
+  const set = (key,value) => setForm(current=>({...current,[key]:value}))
+  const vehicleById = new Map(vehicles.rows.map(item=>[item.id,item]))
+  const staffById = new Map(staff.rows.map(item=>[item.id,item]))
+  const eligibleStaff = staff.rows.filter(item=>item.employment_status==='active' && item.staff_type===form.crew_role)
+  const today = dateOnly(new Date())
+
+  async function save(e) {
+    e.preventDefault(); setMessage('')
+    if (form.assignment_type === 'temporary' && !form.end_date) {
+      setMessage('A temporary replacement must have an end date.')
+      return
+    }
+    if (form.end_date && form.end_date < form.start_date) {
+      setMessage('The end date cannot be earlier than the start date.')
+      return
+    }
+    const {data:{user}} = await supabase.auth.getUser()
+    const payload = {
+      vehicle_id:form.vehicle_id,
+      crew_role:form.crew_role,
+      staff_id:form.staff_id,
+      assignment_type:form.assignment_type,
+      start_date:form.start_date,
+      end_date:form.end_date || null,
+      notes:form.notes || null,
+      created_by:user?.id || null
+    }
+    const {error} = await supabase.from('vehicle_crew_assignments').insert(payload)
+    setMessage(error ? error.message : 'Crew assignment saved. Revenue entries on matching dates will use this assignment automatically.')
+    if (!error) {
+      setForm(current=>({...current,staff_id:'',end_date:'',notes:''}))
+      setVersion(v=>v+1)
+    }
+  }
+
+  async function closePermanentAssignment(item) {
+    const endDate = closingDates[item.id]
+    if (!endDate) { setMessage('Choose an end date before closing the permanent assignment.'); return }
+    if (endDate < item.start_date) { setMessage('The end date cannot be earlier than the assignment start date.'); return }
+    const {error} = await supabase.from('vehicle_crew_assignments').update({end_date:endDate}).eq('id',item.id)
+    setMessage(error ? error.message : 'Permanent assignment end date saved. You can now add the next permanent crew member.')
+    if (!error) setVersion(v=>v+1)
+  }
+
+  const currentByVehicle = vehicles.rows.filter(v=>v.status==='active').map(vehicle=>({
+    vehicle,
+    driver:resolveCrewAssignment(assignments.rows,vehicle.id,'driver',today),
+    conductor:resolveCrewAssignment(assignments.rows,vehicle.id,'conductor',today)
+  }))
+
+  return <div className="content">
+    <div className="page-intro"><div><h1>Vehicle crew assignments</h1><p className="muted">Set permanent drivers and conductors, then record temporary replacements with effective dates.</p></div></div>
+    {canManage && <section className="panel">
+      <h3>Create crew assignment</h3>
+      <form className="form-grid" onSubmit={save}>
+        <label>Vehicle registration<select required value={form.vehicle_id} onChange={e=>set('vehicle_id',e.target.value)}><option value="">Select vehicle</option>{vehicles.rows.filter(v=>v.status==='active').map(v=><option key={v.id} value={v.id}>{v.registration_number}</option>)}</select></label>
+        <label>Crew role<select value={form.crew_role} onChange={e=>{set('crew_role',e.target.value);set('staff_id','')}}><option value="driver">Driver</option><option value="conductor">Conductor</option></select></label>
+        <label>Staff member<select required value={form.staff_id} onChange={e=>set('staff_id',e.target.value)}><option value="">Select {form.crew_role}</option>{eligibleStaff.map(person=><option key={person.id} value={person.id}>{person.full_name}</option>)}</select></label>
+        <label>Assignment type<select value={form.assignment_type} onChange={e=>set('assignment_type',e.target.value)}><option value="permanent">Permanent</option><option value="temporary">Temporary replacement</option></select></label>
+        <label>Start date<input type="date" required value={form.start_date} onChange={e=>set('start_date',e.target.value)}/></label>
+        <label>End date {form.assignment_type==='temporary'?'(required)':'(optional)'}<input type="date" required={form.assignment_type==='temporary'} min={form.start_date} value={form.end_date} onChange={e=>set('end_date',e.target.value)}/></label>
+        <label className="span-2">Notes<input value={form.notes} onChange={e=>set('notes',e.target.value)} placeholder="Reason for replacement or other details"/></label>
+        <button className="primary"><Plus size={16}/> Save assignment</button>
+        {message && <p className="form-message">{message}</p>}
+      </form>
+      <p className="note" style={{marginTop:14}}>Temporary assignments take priority over permanent assignments during their start and end dates. To replace a permanent crew member, first enter an end date for the existing permanent assignment in the history below.</p>
+    </section>}
+    {!canManage && <section className="panel"><p className="muted">You have view-only access to crew assignments. Owners and managers can create or change assignments.</p></section>}
+    <section className="panel">
+      <h3>Current effective crew</h3>
+      {vehicles.busy || assignments.busy || staff.busy ? <p className="muted">Loading assignments…</p> : assignments.error ? <p className="error">{assignments.error}</p> : currentByVehicle.length===0 ? <p className="empty">No active vehicles have been registered.</p> : <div className="table-wrap"><table><thead><tr><th>Vehicle</th><th>Driver</th><th>Driver assignment</th><th>Conductor</th><th>Conductor assignment</th></tr></thead><tbody>{currentByVehicle.map(({vehicle,driver,conductor})=><tr key={vehicle.id}><td><b>{vehicle.registration_number}</b></td><td>{driver ? staffById.get(driver.staff_id)?.full_name || 'Staff record' : 'Not assigned'}</td><td>{driver ? driver.assignment_type : '—'}</td><td>{conductor ? staffById.get(conductor.staff_id)?.full_name || 'Staff record' : 'Not assigned'}</td><td>{conductor ? conductor.assignment_type : '—'}</td></tr>)}</tbody></table></div>}
+    </section>
+    <section className="panel">
+      <h3>Assignment history</h3>
+      {assignments.busy ? <p className="muted">Loading assignment history…</p> : assignments.error ? <p className="error">{assignments.error}</p> : assignments.rows.length===0 ? <p className="empty">No crew assignments have been recorded yet.</p> : <div className="table-wrap"><table><thead><tr><th>Vehicle</th><th>Role</th><th>Staff member</th><th>Type</th><th>Start</th><th>End</th>{canManage&&<th>Close permanent assignment</th>}</tr></thead><tbody>{assignments.rows.map(item=><tr key={item.id}><td><b>{vehicleById.get(item.vehicle_id)?.registration_number || 'Vehicle'}</b></td><td>{item.crew_role}</td><td>{staffById.get(item.staff_id)?.full_name || 'Staff record'}</td><td>{item.assignment_type}</td><td>{item.start_date}</td><td>{item.end_date||'Ongoing'}</td>{canManage&&<td>{item.assignment_type==='permanent' && !item.end_date ? <div className="inline-action"><input aria-label={`End date for ${staffById.get(item.staff_id)?.full_name || 'assignment'}`} type="date" min={item.start_date} value={closingDates[item.id]||''} onChange={e=>setClosingDates(current=>({...current,[item.id]:e.target.value}))}/><button className="secondary small" type="button" onClick={()=>closePermanentAssignment(item)}>Save end date</button></div> : '—'}</td>}</tr>)}</tbody></table></div>}
+    </section>
+  </div>
+}
+
 function Revenue({refresh}) {
   const {rows,busy,error}=useRows('daily_revenue',refresh,'revenue_date')
-  const [vehicles,setVehicles]=useState([]),[staff,setStaff]=useState([])
+  const [vehicles,setVehicles]=useState([]),[staff,setStaff]=useState([]),[assignments,setAssignments]=useState([])
+  const [assignmentError,setAssignmentError]=useState('')
   const [form,setForm]=useState({vehicle_id:'',driver_id:'',conductor_id:'',manager_id:'',revenue_date:new Date().toISOString().slice(0,10),gross_amount:'',odometer_reading:'',notes:''})
   const [message,setMessage]=useState('')
-  useEffect(()=>{Promise.all([supabase.from('vehicles').select('id,registration_number').eq('status','active'),supabase.from('staff').select('id,full_name,staff_type').eq('employment_status','active')]).then(([v,s])=>{setVehicles(v.data||[]);setStaff(s.data||[])})},[])
+  useEffect(()=>{
+    let live=true
+    Promise.all([
+      supabase.from('vehicles').select('id,registration_number').eq('status','active'),
+      supabase.from('staff').select('id,full_name,staff_type,employment_status'),
+      supabase.from('vehicle_crew_assignments').select('id,vehicle_id,staff_id,crew_role,assignment_type,start_date,end_date')
+    ]).then(([v,s,a])=>{
+      if(!live)return
+      setVehicles(v.data||[]);setStaff(s.data||[]);setAssignments(a.data||[])
+      setAssignmentError(a.error?.message||'')
+    })
+    return ()=>{live=false}
+  },[refresh])
+  useEffect(()=>{
+    if (!form.vehicle_id || !form.revenue_date) return
+    const driver = resolveCrewAssignment(assignments,form.vehicle_id,'driver',form.revenue_date)
+    const conductor = resolveCrewAssignment(assignments,form.vehicle_id,'conductor',form.revenue_date)
+    setForm(current=>({...current,driver_id:driver?.staff_id||'',conductor_id:conductor?.staff_id||''}))
+  },[form.vehicle_id,form.revenue_date,assignments])
   const set=(k,v)=>setForm(f=>({...f,[k]:v}))
-  async function save(e){e.preventDefault();setMessage('');const {error}=await supabase.from('daily_revenue').insert({...form,gross_amount:Number(form.gross_amount),odometer_reading:Number(form.odometer_reading)});setMessage(error?error.message:'Revenue entry saved.');if(!error)setForm(f=>({...f,gross_amount:'',odometer_reading:'',notes:''}))}
+  async function save(e){
+    e.preventDefault();setMessage('')
+    const {error}=await supabase.from('daily_revenue').insert({...form,gross_amount:Number(form.gross_amount),odometer_reading:form.odometer_reading===''?null:Number(form.odometer_reading)})
+    setMessage(error?error.message:'Revenue entry saved. The selected driver and conductor are retained with this revenue record.')
+    if(!error)setForm(f=>({...f,gross_amount:'',odometer_reading:'',notes:''}))
+  }
   const amount=Number(form.gross_amount||0)
+  const assignedDriver=form.vehicle_id ? resolveCrewAssignment(assignments,form.vehicle_id,'driver',form.revenue_date) : null
+  const assignedConductor=form.vehicle_id ? resolveCrewAssignment(assignments,form.vehicle_id,'conductor',form.revenue_date) : null
   return <div className="content"><div className="page-intro"><h1>Daily revenue</h1><p className="muted">Record gross takings for each vehicle and view the commission split.</p></div>
     <section className="panel"><h3>Add revenue entry</h3><form className="form-grid" onSubmit={save}>
       <label>Vehicle<select required value={form.vehicle_id} onChange={e=>set('vehicle_id',e.target.value)}><option value="">Select vehicle</option>{vehicles.map(x=><option key={x.id} value={x.id}>{x.registration_number}</option>)}</select></label>
-      {['driver','conductor','manager'].map(t=><label key={t}>{t[0].toUpperCase()+t.slice(1)}<select required value={form[t+'_id']} onChange={e=>set(t+'_id',e.target.value)}><option value="">Select {t}</option>{staff.filter(x=>x.staff_type===t).map(x=><option key={x.id} value={x.id}>{x.full_name}</option>)}</select></label>)}
       <label>Date<input type="date" required value={form.revenue_date} onChange={e=>set('revenue_date',e.target.value)}/></label>
+      <label>Driver<select required value={form.driver_id} onChange={e=>set('driver_id',e.target.value)}><option value="">Select driver</option>{staff.filter(x=>x.staff_type==='driver' && (x.employment_status==='active' || x.id===assignedDriver?.staff_id)).map(x=><option key={x.id} value={x.id}>{x.full_name}{x.employment_status==='active'?'':' (inactive historical assignment)'}</option>)}</select></label>
+      <label>Conductor<select required value={form.conductor_id} onChange={e=>set('conductor_id',e.target.value)}><option value="">Select conductor</option>{staff.filter(x=>x.staff_type==='conductor' && (x.employment_status==='active' || x.id===assignedConductor?.staff_id)).map(x=><option key={x.id} value={x.id}>{x.full_name}{x.employment_status==='active'?'':' (inactive historical assignment)'}</option>)}</select></label>
+      <label>Manager<select required value={form.manager_id} onChange={e=>set('manager_id',e.target.value)}><option value="">Select manager</option>{staff.filter(x=>x.staff_type==='manager' && x.employment_status==='active').map(x=><option key={x.id} value={x.id}>{x.full_name}</option>)}</select></label>
       <label>Gross revenue (USD)<input type="number" min="0" step="0.01" required value={form.gross_amount} onChange={e=>set('gross_amount',e.target.value)}/></label>
-      <label>Current odometer reading (km)<input type="number" min="0" step="1" required value={form.odometer_reading} onChange={e=>set('odometer_reading',e.target.value)} placeholder="Enter tracker reading"/></label>
+      <label>Current odometer reading (km)<input type="number" min="0" step="1" value={form.odometer_reading} onChange={e=>set('odometer_reading',e.target.value)} placeholder="Enter tracker reading"/></label>
       <label className="span-2">Notes<input value={form.notes} onChange={e=>set('notes',e.target.value)}/></label>
+      <div className="assignment-hint span-2"><b>Assignment for selected date:</b> Driver: {assignedDriver ? staff.find(x=>x.id===assignedDriver.staff_id)?.full_name || 'Assigned driver' : 'No assignment found'} · Conductor: {assignedConductor ? staff.find(x=>x.id===assignedConductor.staff_id)?.full_name || 'Assigned conductor' : 'No assignment found'}. You can select the actual crew used if a different person worked that day.</div>
+      {assignmentError && <p className="error span-2">Could not load crew assignments: {assignmentError}</p>}
       <div className="commission-preview span-2"><b>Commission preview</b><span>Driver 15%: {money(amount*.15)}</span><span>Conductor 8%: {money(amount*.08)}</span><span>Manager 3%: {money(amount*.03)}</span><strong>Company 74%: {money(amount*.74)}</strong></div>
       <button className="primary"><Plus size={16}/> Save revenue</button>{message&&<p className="form-message">{message}</p>}
     </form></section>

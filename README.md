@@ -1,42 +1,36 @@
-# Tripple P Logistics Management System
+# Tripple P Logistics — Stage 2: Vehicle Crew Assignments
 
-A React + Vite starter application connected to Supabase.
+This update builds on the Vehicle Service and Mileage Tracking project.
 
-## Local setup
-1. Install Node.js (LTS).
-2. Copy `.env.example` to `.env`.
-3. Add your Supabase Project URL and **publishable** key to `.env`.
-4. Run `npm install`.
-5. Run `npm run dev`.
+## Included
 
-## Security
-- Never put a Supabase secret/service-role key in this project.
-- Never commit `.env` files.
-- Database access must be protected by Supabase Row Level Security (RLS).
-- The app reads each user's role from `public.profiles`; the database remains the authority.
+- Permanent driver and conductor assignments for each active vehicle.
+- Temporary replacement assignments with required start and end dates.
+- Temporary assignments take priority over permanent assignments on matching dates.
+- Revenue form automatically selects the effective driver and conductor for the selected vehicle and revenue date.
+- Revenue entry still allows the operator to select the actual crew member used; the selected driver/conductor IDs are saved on the revenue record as the historical snapshot.
+- Assignment history is retained. Managers and Owners can close an ongoing permanent assignment by recording its end date.
+- Database validation checks staff role and active employment, date ranges, and overlapping assignments of the same type for a vehicle and crew role.
 
-## Current starter scope
-- Email/password sign-in and sign-out.
-- Role-aware navigation for owner, manager and accountant.
-- Dashboard summary for revenue, expenses and company share.
-- Read/write screens for daily revenue and expenses.
-- Vehicle and staff register screens for owner/manager.
-- Payroll period and payment record screens for financial users.
+## Database migration
 
-The app expects the tables created in the Supabase setup script.
+Run `supabase/migrations/202612280001_vehicle_crew_assignments.sql` in Supabase SQL Editor after the previous vehicle service and mileage migration has succeeded.
 
-## Vehicle service and odometer module
+The migration is additive. It creates a new table, indexes, a validation trigger and row-level security policies. It does not delete existing staff, vehicle, revenue or payroll records.
 
-The first vehicle-maintenance update adds:
-- A Vehicle Service page for recording completed services and their costs/details.
-- A 20-day next-service date calculated from each completed service date.
-- Dashboard alerts showing registration numbers for vehicles due today or overdue.
-- One current odometer reading (km) on each new daily revenue entry.
+## Deploying
 
-### Database migration
-Before deploying the updated website, run the SQL file below in the Supabase SQL Editor:
-`supabase/migrations/202612270001_vehicle_service_and_mileage.sql`
+Use the complete project contents in this folder in the existing GitHub repository, preserving the repository's root layout. Keep the Cloudflare settings already configured for this project:
 
-The migration is additive: it adds a nullable odometer column to `daily_revenue` and creates `vehicle_service_records`. Existing rows are not deleted or rewritten. Existing revenue entries will display a dash for mileage until new readings are entered.
+- Build command: `npm run build`
+- Deploy command: `npx wrangler deploy`
+- Root directory: `/`
 
-Only authenticated users can view service records. The existing `is_owner_or_manager()` database function is used to restrict service-record changes to Owners and Managers. The website's revenue form requires an odometer reading for new entries.
+Do not deploy until the SQL migration has run successfully and the local or Cloudflare build has succeeded.
+
+## Notes
+
+- Assignment dates are inclusive: both start date and end date apply.
+- A temporary assignment overrides a permanent assignment only for its effective dates. Outside those dates, the permanent assignment is selected automatically.
+- The application stores the actual driver and conductor IDs on each daily revenue entry, so later assignment changes do not rewrite historical revenue crew details.
+- If a vehicle has no effective assignment for a selected date, the revenue form allows the operator to choose the actual driver and conductor manually.
